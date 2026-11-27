@@ -1,0 +1,987 @@
+// React & Vendor Libs
+const { useState, useMemo, useEffect } = wp.element;
+
+// NekoUI
+import {
+  NekoPill, NekoButton, NekoTypo, NekoPage, NekoBlock, NekoHeader, NekoContainer, NekoSettings, NekoModal, NekoInput, NekoTextArea, NekoLog,
+  NekoTabs, NekoTab, NekoWrapper, NekoColumn, NekoCheckboxGroup, NekoCheckbox, NekoSelect, NekoOption, NekoQuickLinks, NekoLink
+} from '@neko-ui';
+import { postFetch, toHTML } from '@neko-ui';
+
+import { LicenseBlock } from '@common';
+import { apiUrl, prefix, domain, isRegistered, isPro, restNonce, postTypes, postTags, accounts, options as defaultOptions, restUrl } from '@app/settings';
+import { FactoryService } from './settings/FactoryService';
+import SettingsDefault from './Settings.Default';
+import PublicAPIEndpoints from './PublicAPIEndpoints';
+
+import i18n from '@app/i18n';
+import { refreshLogs, clearLogs } from '@app/requests/logRequests';
+
+const Settings = () => {
+
+  const [options, setOptions] = useState(defaultOptions);
+  const [busyAction, setBusyAction] = useState(false);
+  const [showModal, setShowModal] = useState(false);
+  const [optionError, setOptionError] = useState('');
+  const [settingsSection, setSettingsSection] = useState(() => {
+    const saved = localStorage.getItem('sclegn_settings_section');
+    return saved || 'interface';
+  });
+  const [serviceSubsection, setServiceSubsection] = useState(() => {
+    // Default to first enabled service
+    if (isTwitterEnabled) return 'twitter';
+    if (isFacebookEnabled) return 'facebook';
+    if (isLinkedInEnabled) return 'linkedin';
+    if (isPinterestInEnabled) return 'pinterest';
+    if (isMastodonEnabled) return 'mastodon';
+    return 'twitter';
+  });
+  const [curlModal, setCurlModal] = useState({ isOpen: false, command: '', title: '' });
+
+  console.log(postTags);
+
+  const baseUrl = restUrl.replace('/wp-json', '');
+  const hasAI = typeof mwai !== 'undefined';
+  const busy = busyAction;
+  const services = options?.services ?? [];
+  const modules = options?.modules ?? [];
+  const defaults = options?.defaults ?? [];
+  const draftEnabled = options?.draft_enabled ?? false;
+  const publicAPI = options?.public_api ?? false;
+  const apiToken = options?.api_token ?? '';
+  const aiSuggestions = options?.ai_suggestions ?? false;
+  const defaultService = options?.default_service;
+  const logsEnabled = options?.logs_enabled ?? false;
+
+  const autoSchedulePosts = Number(options?.auto_schedule_posts);
+  const isTwitterEnabled = modules?.includes('twitter');
+  const isFacebookEnabled = modules?.includes('facebook');
+  const isLinkedInEnabled = modules?.includes('linkedin');
+  const isPinterestInEnabled = modules?.includes('pinterest');
+  const isMastodonEnabled = modules?.includes('mastodon');
+
+
+  const defaultTemplate = "📣 Read our new article: {title} | {excerpt:10} \n\n 🔗 Read more at: {url}.";
+
+  const hasDefaults = options.defaults?.lenght > 0;
+  const immediateStatus = draftEnabled ? 'draft' : hasDefaults ? 'schedule' : 'publish';
+
+  const autoSchedules = [
+    { label: 'Disabled', value: 0 },
+    { label: `Immediately ( Will ${immediateStatus} )`, value: 1 },
+    { label: 'More than 3 days later', value: 259200 }, // 3 * 24 * 60 * 60
+    { label: 'More than one month later', value: 2592000 }, // 30 * 24 * 60 * 60
+  ];
+
+  // Save settings section to localStorage whenever it changes
+  useEffect(() => {
+    localStorage.setItem('sclegn_settings_section', settingsSection);
+  }, [settingsSection]);
+
+  const generate_random_token = () => {
+    return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+  }
+
+  const updateOption = async ({ value, name, busyAction, onSuccess, baseOptions = null }) => {
+    setBusyAction(true);
+
+    const newOptions = {
+      ...(baseOptions ?? options),
+      [name]: value
+    };
+
+    try {
+      const result = await postFetch(`${apiUrl}/update_option`, {
+        json: { options: newOptions },
+        nonce: restNonce
+      });
+      if (!result.success) {
+        setOptionError(result.message);
+        return;
+      }
+      setOptions(result.options);
+      if (onSuccess) {
+        await onSuccess(result.options);
+      }
+    }
+    catch (err) {
+      alert(err.message);
+    }
+    finally {
+      setBusyAction(false);
+    }
+  }
+
+  const deleteAllDrafts = async () => {
+    setBusyAction(true);
+    try {
+      const result = await postFetch(`${apiUrl}/delete_all_drafts`, { nonce: restNonce });
+      if (!result.success) {
+        setOptionError(result.message);
+        return;
+      }
+      alert('🟢 All drafts have been deleted.');
+      setOptionError('');
+    }
+    catch (err) {
+      alert(err.message);
+    }
+    finally {
+      setBusyAction(false);
+    }
+  }
+
+  const requestService = async (serviceId, action = 'test', params = {}) => {
+    setBusyAction(true);
+    let res = await postFetch(`${apiUrl}/request_service`, { json: { id: serviceId, action, params }, nonce: restNonce });
+    setBusyAction(false);
+    return res;
+  }
+
+  // TODO: We should have a modal asking for the serviceName before calling this
+  const addService = async (serviceType, serviceName = 'My Service') => {
+    const newServices = [...services, { name: serviceName, type: serviceType }];
+    updateOption({ value: newServices, name: 'services' });
+  }
+
+  const modifyService = async (serviceId, updatedAttributes) => {
+    let service = services.find(x => x.id === serviceId);
+    // console.log({ serviceId, updatedAttributes });
+    service = { ...service, ...updatedAttributes };
+    const newServices = [...services.filter(x => x.id !== serviceId), service];
+    await updateOption({ value: newServices, name: 'services' });
+  }
+
+  const removeService = async (serviceId) => {
+    const service = services.find(x => x.id === serviceId);
+    const onSuccess = async (options) => {
+      const targetIds = [];
+      if (service.type === 'facebook') {
+        if (service?.accounts) {
+          const ids = service?.accounts?.map(v => v.hasOwnProperty('instagram') ?
+            [v.id, v.instagram.id] : [v.id]).flat();
+          targetIds.push(...ids);
+        }
+      }
+      else if (service.type === 'pinterest' && !!service.boards) {
+        const ids = service.boards?.map(v => v.id);
+        targetIds.push(...ids);
+      }
+      else {
+        targetIds.push(service.id);
+      }
+      const newDefaults = defaults.filter(v => !targetIds.includes(v.accountId));
+      if (defaults.length === newDefaults.length) {
+        return;
+      }
+      await updateOption({ value: newDefaults, name: 'defaults', baseOptions: options });
+    }
+    const newServices = services.filter(x => x.id !== serviceId);
+    await updateOption({ value: newServices, name: 'services', onSuccess: onSuccess });
+  }
+
+  /**
+   * Settings
+   */
+
+  const sortedServices = useMemo(() => services.sort((a, b) => {
+    if (a.id < b.id) { return -1; }
+    if (a.id > b.id) { return 1; }
+    return 0;
+  }), [services]);
+
+  const onUpdateSettingsDefaults = async (accountId, key, value) => {
+    const newDefault = defaults.find(v => v.accountId === accountId) || {
+      accountId
+    };
+    newDefault[key] = value;
+    const newDefaults = [...defaults.filter(v => v.accountId !== accountId), newDefault];
+    updateOption({ value: newDefaults, name: 'defaults' });
+  }
+
+  const onOmtimizeDefaultsData = () => {
+    const accountIds = accounts.map(v => v.accountId);
+    const newDefaults = defaults.filter(v => accountIds.includes(v.accountId));
+    updateOption({ value: newDefaults, name: 'defaults' });
+  }
+
+  const onResetAllData = async () => {
+    setBusyAction(true);
+    try {
+      await postFetch(`${apiUrl}/reset_all_data`, { nonce: restNonce });
+    }
+    catch (err) {
+      alert(err.message);
+    }
+    finally {
+      setBusyAction(false);
+    }
+  }
+
+  return (
+    <NekoPage>
+
+      <NekoHeader title='Social Engine' section='Settings' subtitle='By Jordy Meow'
+        isPro={isPro}
+      >
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+          <NekoButton className="header" icon='dashboard' disabled
+            onClick={() => location.href = 'upload.php?page=sclegn_dashboard'}>
+            Dashboard
+          </NekoButton>
+          <NekoButton className="header" icon='settings' disabled>
+            Settings
+          </NekoButton>
+        </div>
+      </NekoHeader>
+
+      <NekoWrapper>
+
+        <NekoColumn fullWidth>
+          <NekoContainer>
+            <NekoTypo p>With Social Engine, you will be able to schedule your posts on social media in advance, and have them posted automatically for you. First, you'll need to set up your Social Networks, then you can start planning everything using the Dashboard.</NekoTypo>
+          </NekoContainer>
+
+          <NekoTabs keepTabOnReload={true}>
+
+            <NekoTab title='Settings'>
+              <NekoWrapper>
+
+                <NekoColumn minimal fullWidth style={{ paddingLeft: 10, paddingTop: 10 }}>
+                  <NekoQuickLinks inversed name="quicklinks"
+                    value={settingsSection} onChange={setSettingsSection}>
+                    <NekoLink title="Interface" value="interface" />
+                    <NekoLink title="Scheduling" value="scheduling" />
+                    <NekoLink title="Public API" value="public_api" />
+                    <NekoLink title="Advanced" value="advanced" />
+                  </NekoQuickLinks>
+                </NekoColumn>
+
+                <NekoColumn minimal fullWidth>
+                  <NekoWrapper>
+
+                    {/* LEFT COLUMN */}
+                    <NekoColumn minimal>
+
+                      {/* INTERFACE SECTION - LEFT */}
+                      {settingsSection === 'interface' && <>
+                        <NekoBlock busy={busy} className="primary" title="Connected Services">
+                          {!accounts.length && (
+                            <div>
+                              <NekoTypo p style={{ marginBottom: '15px' }}>
+                                You haven't connected any social media accounts yet. Get started by adding your first service in the <strong>Social Networks</strong> tab.
+                              </NekoTypo>
+                              <NekoTypo p>
+                                Social Engine supports Twitter/X, Facebook, Instagram, LinkedIn, Pinterest, and Mastodon. Once connected, you'll be able to schedule posts to all your accounts from one place.
+                              </NekoTypo>
+                            </div>
+                          )}
+                          {accounts.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
+                              {accounts.map((account) => (
+                                <div key={account.accountId} style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  padding: '10px',
+                                  background: '#00000014',
+                                  borderRadius: '4px'
+                                }}>
+                                  <NekoPill icon={account.type} label={account.name} />
+                                  <span style={{ marginLeft: '10px', flex: 1 }}>{account.type}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} className="primary" title="General">
+                          {!accounts.length && <p>Start by creating your first service in the Social Networks tab.</p>}
+                          {accounts.length > 0 &&
+                            <>
+                              <NekoSettings title="Default Service">
+                                <NekoSelect name="default_service" scrolldown={true} onChange={(value, name) => updateOption({ value, name })} value={defaultService} style={{ marginTop: 0 }}>
+                                  {accounts.map((v) => <NekoOption id={v.accountId} icon={v.type} value={v.accountId} label={v.name} />)}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Draft">
+                                <NekoCheckboxGroup max="1">
+                                  <NekoCheckbox name="draft_enabled" label="Enabled" value="1"
+                                    checked={draftEnabled && isRegistered}
+                                    description="The social posts will require an additional check by an administrator or editor. Ideal, if you are not working alone."
+                                    requirePro={!isRegistered} isPro={isRegistered}
+                                    onChange={(value, name) => updateOption({ value, name })} />
+                                </NekoCheckboxGroup>
+                              </NekoSettings>
+                            </>
+                          }
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} className="primary" title="AI Engine"
+                          action={<>
+                            {hasAI &&
+                              <NekoPill className="success" label={'AI Engine'} />}
+                            {!hasAI &&
+                              <div>
+                                <NekoPill className="danger" children={'Download AI Engine'}
+                                  link={'https://meowapps.com/ai-engine/'}
+                                />
+                              </div>}
+                          </>}
+                        >
+                          <NekoSettings title="AI Suggestions">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="ai_suggestions" label="Enabled" value="1"
+                                checked={aiSuggestions}
+                                description="AI Engine will suggest you some text to use for your social posts. It will also suggest you some hashtags to use."
+                                disabled={!hasAI}
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} title="Hashtags" className="primary">
+                          <NekoTypo p>Manage your hashtag groups here. Coming soon!</NekoTypo>
+                        </NekoBlock>
+                      </>}
+
+                      {/* SCHEDULING SECTION - LEFT */}
+                      {settingsSection === 'scheduling' && <>
+                        <NekoBlock busy={busy} className="primary" title="Template">
+                          <NekoSettings title="Template Text">
+                            <NekoTextArea name="template" value={options?.template ??
+                              options.template != '' ? options.template : defaultTemplate}
+                              onBlur={(v) => updateOption({ value: v, name: 'template' })}
+                              description="This template will be used to generate the text of your social posts. You can use variables such as {title}, {url}, {site}, {user}, {author}, {excerpt:50}, {content:50}  (limit up to 50 words, use any number you want), {tags}, {date}, {acf:field}  to add dynamic content."
+                            />
+                          </NekoSettings>
+
+                          <NekoSettings title="Use Featured Image">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="use_featured_image" label="Enabled" value="1"
+                                checked={options?.use_featured_image ?? false}
+                                description="If the post has a featured image, it will be used in the social post by default."
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+                        </NekoBlock>
+                      </>}
+
+                      {/* PUBLIC API SECTION - LEFT */}
+                      {settingsSection === 'public_api' && <>
+                        <NekoBlock busy={busy} className="primary" title="Public API">
+                          <p style={{ marginBottom: 15 }}>
+                            The Public API enables integration with automation platforms and external applications. Use it with <a href="https://www.make.com" target="_blank" rel="noopener noreferrer">Make.com ↗</a>, n8n, Zapier, or any platform that supports HTTP requests to automate social media workflows and connect your WordPress site with other services.
+                          </p>
+                          <NekoSettings title="Enable Public API">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="public_api" label="Enabled" value="1"
+                                checked={publicAPI}
+                                description={toHTML(
+                                  'This will allow you to use the <a href="https://meowarts.notion.site/Public-REST-API-198a2b85240347b38261bda351241ad7?pvs=4" target="_blank">Public API</a> to schedule posts from other websites or apps.'
+                                )}
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+
+                          {publicAPI && (
+                            <>
+                              <NekoSettings title={"Bearer Token"}>
+                                <div style={{ display: 'flex', gap: '10px' }}>
+                                  <NekoInput
+                                    style={{ flex: 1 }}
+                                    name='api_token'
+                                    value={apiToken}
+                                    onBlur={updateOption}
+                                  />
+                                  <NekoButton
+                                    rounded
+                                    icon="replay"
+                                    onClick={() => updateOption({ value: generate_random_token(), name: 'api_token' })}
+                                  />
+                                </div>
+                              </NekoSettings>
+                            </>
+                          )}
+                        </NekoBlock>
+
+                        {publicAPI && (
+                          <NekoBlock busy={busy} title="Authentication" className="primary">
+                            <p style={{ marginBottom: 10, fontSize: 13 }}>
+                              All endpoints require Bearer Token authentication. Include this header in all requests:
+                            </p>
+                            <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, fontSize: 12, marginBottom: 15 }}>
+Authorization: Bearer {apiToken || 'YOUR_TOKEN'}
+                            </pre>
+
+                            <div style={{ padding: 15, border: '1px solid #ddd', borderRadius: 8, background: '#f8f8f8' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                  <span style={{ padding: '2px 8px', backgroundColor: '#4CAF50', color: 'white', borderRadius: 4, fontSize: 12, fontWeight: 600 }}>GET</span>
+                                  <code style={{ fontSize: 14 }}>/wp-json/social-engine/api/v1/account</code>
+                                </div>
+                                <NekoButton
+                                  size="small"
+                                  className="secondary"
+                                  icon="zap"
+                                  onClick={() => setCurlModal({
+                                    isOpen: true,
+                                    title: 'Get Default Account',
+                                    command: `curl -X GET "${baseUrl}/wp-json/social-engine/api/v1/account" \\\n  -H "Authorization: Bearer ${apiToken || 'YOUR_TOKEN'}"`
+                                  })}
+                                  title="Show cURL command"
+                                >
+                                  cURL
+                                </NekoButton>
+                              </div>
+                              <p style={{ margin: 0, color: '#666', fontSize: 13 }}>Test authentication and get the default social media account</p>
+                            </div>
+                          </NekoBlock>
+                        )}
+                      </>}
+
+                      {/* ADVANCED SECTION - LEFT */}
+                      {settingsSection === 'advanced' && <>
+                        <NekoBlock busy={busy} title="Maintenance" className="primary">
+                          <NekoSettings title="Reset">
+                            <NekoButton onClick={() => { setShowModal(true) }} className="danger" disabled={busy}>
+                              Reset All Data
+                            </NekoButton>
+                          </NekoSettings>
+                        </NekoBlock>
+                      </>}
+
+                    </NekoColumn>
+
+                    {/* RIGHT COLUMN - CONTEXT SENSITIVE */}
+                    <NekoColumn minimal>
+
+                      {/* INTERFACE SECTION - RIGHT (empty for now) */}
+                      {settingsSection === 'interface' && <>
+                      </>}
+
+                      {/* SCHEDULING SECTION - RIGHT */}
+                      {settingsSection === 'scheduling' && <>
+                        <NekoBlock busy={busy} className="primary" title="Auto Schedule">
+                          <NekoSettings title="Auto-Schedule Posts">
+                            <NekoSelect name="auto_schedule_posts" scrolldown={true}
+                              onChange={(value, name) => updateOption({ value, name })} value={autoSchedulePosts} style={{ marginTop: 0 }}>
+                              {autoSchedules.map((v) => <NekoOption id={v.value} value={v.value} label={v.label}
+                              />)}
+                            </NekoSelect>
+                          </NekoSettings>
+
+                          {autoSchedulePosts > 0 &&
+                            <>
+                              <NekoSettings title="Auto-Scheduled Services">
+                                <NekoSelect
+                                  scrolldown
+                                  multiple
+                                  name="selected_services"
+                                  value={options?.selected_services}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                >
+                                  {accounts.map((v) => <NekoOption id={v.accountId} icon={v.type} value={v.accountId} label={v.name} />)}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Post Types">
+                                <NekoSelect
+                                  scrolldown
+                                  name="selected_post_types"
+                                  value={options?.selected_post_types}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                  multiple
+                                >
+                                  {Object.keys(postTypes).map((key) => (
+                                    <NekoOption value={key} label={postTypes[key]} />
+                                  ))}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Tags">
+                                <NekoSelect
+                                  scrolldown
+                                  name="selected_post_tags"
+                                  value={options?.selected_post_tags}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                  description="The tags will be used to filter posts within the selected post types. If empty, all the posts will be Scheduled."
+                                  multiple
+                                >
+                                  {Object.keys(postTags).map((key) => (
+                                    <NekoOption value={key} label={postTags[key]} />
+                                  ))}
+                                </NekoSelect>
+                              </NekoSettings>
+                            </>
+                          }
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} className="primary" title="Posting Times">
+                          <NekoTypo p style={{ marginBottom: '15px' }}>
+                            Configure default posting times for each account. These times will be used when auto-scheduling posts.
+                          </NekoTypo>
+                          <SettingsDefault defaults={options?.defaults} accounts={options?.accounts} busy={busy} updateOption={updateOption} />
+                        </NekoBlock>
+                      </>}
+
+                      {/* PUBLIC API - AVAILABLE ENDPOINTS */}
+                      {settingsSection === 'public_api' && publicAPI && (
+                        <PublicAPIEndpoints
+                          apiToken={apiToken}
+                          baseUrl={baseUrl}
+                          setCurlModal={setCurlModal}
+                        />
+                      )}
+
+                      {/* ADVANCED SECTION - RIGHT */}
+                      {settingsSection === 'advanced' && <>
+                        <NekoBlock busy={busy} title="Dev Tools" className="primary">
+                          <NekoSettings title="Logs">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="logs_enabled" label="Enabled" value="1"
+                                checked={logsEnabled}
+                                description="Show all the logs from the Social Engine processes in a console inside the dashboard."
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+
+                          {logsEnabled && <NekoLog
+                            refreshQuery={refreshLogs}
+                            clearQuery={clearLogs}
+                            i18n={i18n}
+                          />}
+                        </NekoBlock>
+                      </>}
+
+                    </NekoColumn>
+                  </NekoWrapper>
+                </NekoColumn>
+
+              </NekoWrapper>
+            </NekoTab>
+
+            <NekoTab title='Social Networks'>
+              <NekoWrapper>
+
+                <NekoColumn minimal fullWidth style={{ paddingLeft: 10, paddingTop: 10 }}>
+                  <NekoQuickLinks inversed name="service-subsection"
+                    value={serviceSubsection} onChange={setServiceSubsection}>
+                    {isTwitterEnabled && <NekoLink title="Twitter / X" value="twitter" />}
+                    {isFacebookEnabled && <NekoLink title="Facebook" value="facebook" />}
+                    {isLinkedInEnabled && <NekoLink title="LinkedIn" value="linkedin" />}
+                    {isPinterestInEnabled && <NekoLink title="Pinterest" value="pinterest" />}
+                    {isMastodonEnabled && <NekoLink title="Mastodon" value="mastodon" />}
+                  </NekoQuickLinks>
+                </NekoColumn>
+
+                <NekoColumn minimal fullWidth>
+
+                      {/* SERVICES / SOCIAL NETWORKS SECTION */}
+                      {serviceSubsection === 'twitter' && isTwitterEnabled && (
+                          <>
+                            <div style={{ margin: '10px 10px 25px 10px' }}>
+                              <NekoButton onClick={() => { addService('twitter') }} color={'var(--neko-purple)'}
+                                icon="plus"
+                                disabled={busy || !modules.includes('twitter')}>
+                                New Service for Twitter
+                              </NekoButton>
+                            </div>
+
+                            {sortedServices.filter(service => service?.type === 'twitter').map(service =>
+                              <NekoBlock busy={busy} key={service.id} title={service.name} className="primary">
+                                <FactoryService busy={busy} service={service} modifyService={modifyService}
+                                  removeService={removeService} requestService={requestService} />
+                              </NekoBlock>
+                            )}
+                          </>
+                        )}
+
+                        {serviceSubsection === 'facebook' && isFacebookEnabled && (
+                          <>
+                            <div style={{ margin: '10px 10px 25px 10px' }}>
+                              <NekoButton onClick={() => { addService('facebook') }} color={'var(--neko-purple)'}
+                                icon="plus"
+                                disabled={busy || !modules.includes('facebook')}>
+                                New Service for Facebook
+                              </NekoButton>
+                            </div>
+
+                            {sortedServices.filter(service => service?.type === 'facebook').map(service =>
+                              <NekoBlock busy={busy} key={service.id} title={service.name} className="primary">
+                                <FactoryService busy={busy} service={service} modifyService={modifyService}
+                                  removeService={removeService} requestService={requestService} />
+                              </NekoBlock>
+                            )}
+                          </>
+                        )}
+
+                        {serviceSubsection === 'linkedin' && isLinkedInEnabled && (
+                          <>
+                            <div style={{ margin: '10px 10px 25px 10px' }}>
+                              <NekoButton onClick={() => { addService('linkedin') }} color={'var(--neko-purple)'}
+                                icon="plus"
+                                disabled={busy || !modules.includes('linkedin')}>
+                                New Service for LinkedIn
+                              </NekoButton>
+                            </div>
+
+                            {sortedServices.filter(service => service?.type === 'linkedin').map(service =>
+                              <NekoBlock busy={busy} key={service.id} title={service.name} className="primary">
+                                <FactoryService busy={busy} service={service} modifyService={modifyService}
+                                  removeService={removeService} requestService={requestService} />
+                              </NekoBlock>
+                            )}
+                          </>
+                        )}
+
+                        {serviceSubsection === 'pinterest' && isPinterestInEnabled && (
+                          <>
+                            <div style={{ margin: '10px 10px 25px 10px' }}>
+                              <NekoButton onClick={() => { addService('pinterest') }} color={'var(--neko-purple)'}
+                                icon="plus"
+                                disabled={busy || !modules.includes('pinterest')}>
+                                New Service for Pinterest
+                              </NekoButton>
+                            </div>
+
+                            {sortedServices.filter(service => service?.type === 'pinterest').map(service =>
+                              <NekoBlock busy={busy} key={service.id} title={service.name} className="primary">
+                                <FactoryService busy={busy} service={service} modifyService={modifyService}
+                                  removeService={removeService} requestService={requestService} />
+                              </NekoBlock>
+                            )}
+                          </>
+                        )}
+
+                        {serviceSubsection === 'mastodon' && isMastodonEnabled && (
+                          <>
+                            <div style={{ margin: '10px 10px 25px 10px' }}>
+                              <NekoButton onClick={() => { addService('mastodon') }} color={'var(--neko-purple)'}
+                                icon="plus"
+                                disabled={busy || !modules.includes('mastodon')}>
+                                New Service for Mastodon
+                              </NekoButton>
+                            </div>
+
+                            {sortedServices.filter(service => service?.type === 'mastodon').map(service =>
+                              <NekoBlock busy={busy} key={service.id} title={service.name} className="primary">
+                                <FactoryService busy={busy} service={service} modifyService={modifyService}
+                                  removeService={removeService} requestService={requestService} />
+                              </NekoBlock>
+                            )}
+                          </>
+                        )}
+
+                </NekoColumn>
+
+              </NekoWrapper>
+            </NekoTab>
+                        <NekoBlock busy={busy} className="primary" title="Template">
+                          <NekoSettings title="Template Text">
+                            <NekoTextArea name="template" value={options?.template ??
+                              options.template != '' ? options.template : defaultTemplate}
+                              onBlur={(v) => updateOption({ value: v, name: 'template' })}
+                              description="This template will be used to generate the text of your social posts. You can use variables such as {title}, {url}, {site}, {user}, {author}, {excerpt:50}, {content:50}  (limit up to 50 words, use any number you want), {tags}, {date}, {acf:field}  to add dynamic content."
+                            />
+                          </NekoSettings>
+
+                          <NekoSettings title="Use Featured Image">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="use_featured_image" label="Enabled" value="1"
+                                checked={options?.use_featured_image ?? false}
+                                description="If the post has a featured image, it will be used in the social post by default."
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+                        </NekoBlock>
+                      </>}
+
+                      {/* PUBLIC API SECTION */}
+                      {settingsSection === 'public_api' && <>
+                        <NekoBlock busy={busy} className="primary" title="Public API">
+                          <NekoSettings title="Enable Public API">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="public_api" label="Enabled" value="1"
+                                checked={publicAPI}
+                                description={toHTML(
+                                  'This will allow you to use the <a href="https://meowarts.notion.site/Public-REST-API-198a2b85240347b38261bda351241ad7?pvs=4" target="_blank">Public API</a> to schedule posts from other websites or apps.'
+                                )}
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+
+                          {publicAPI && (
+                            <>
+                              <NekoSettings title={"Bearer Token"}>
+                                <div style={{ display: 'flex', gap: '10px' }}>
+                                  <NekoInput
+                                    style={{ flex: 1 }}
+                                    name='api_token'
+                                    value={apiToken}
+                                    onBlur={updateOption}
+                                  />
+                                  <NekoButton
+                                    rounded
+                                    icon="replay"
+                                    onClick={() => updateOption({ value: generate_random_token(), name: 'api_token' })}
+                                  />
+                                </div>
+                              </NekoSettings>
+
+                              <NekoTypo p style={{ marginTop: '15px', padding: '10px', background: '#00000014', borderRadius: '4px' }}>
+                                <strong>Authentication:</strong> Include your Bearer token in the Authorization header:<br />
+                                <code style={{ fontSize: '12px' }}>Authorization: Bearer YOUR_TOKEN_HERE</code>
+                              </NekoTypo>
+                            </>
+                          )}
+                        </NekoBlock>
+                      </>}
+
+                      {/* ADVANCED SECTION */}
+                      {settingsSection === 'advanced' && <>
+                        <NekoBlock busy={busy} className="primary" title="General">
+                          {!accounts.length && <p>Start by creating your first service (Twitter, Facebook, etc).</p>}
+                          {accounts.length > 0 &&
+                            <>
+                              <NekoSettings title="Default Service">
+                                <NekoSelect name="default_service" scrolldown={true} onChange={(value, name) => updateOption({ value, name })} value={defaultService} style={{ marginTop: 0 }}>
+                                  {accounts.map((v) => <NekoOption id={v.accountId} icon={v.type} value={v.accountId} label={v.name} />)}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Draft">
+                                <NekoCheckboxGroup max="1">
+                                  <NekoCheckbox name="draft_enabled" label="Enabled" value="1"
+                                    checked={draftEnabled && isRegistered}
+                                    description="The social posts will require an additional check by an administrator or editor. Ideal, if you are not working alone."
+                                    requirePro={!isRegistered} isPro={isRegistered}
+                                    onChange={(value, name) => updateOption({ value, name })} />
+                                </NekoCheckboxGroup>
+                              </NekoSettings>
+                            </>
+                          }
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} className="primary" title="AI Engine"
+                          action={<>
+                            {hasAI &&
+                              <NekoPill className="success" label={'AI Engine'} />}
+                            {!hasAI &&
+                              <div>
+                                <NekoPill className="danger" children={'Download AI Engine'}
+                                  link={'https://meowapps.com/ai-engine/'}
+                                />
+                              </div>}
+                          </>}
+                        >
+                          <NekoSettings title="AI Suggestions">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="ai_suggestions" label="Enabled" value="1"
+                                checked={aiSuggestions}
+                                description="AI Engine will suggest you some text to use for your social posts. It will also suggest you some hashtags to use."
+                                disabled={!hasAI}
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} title="Hashtags" className="primary">
+                          <NekoTypo p>Manage your hashtag groups here. Coming soon!</NekoTypo>
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} title="Dev Tools" className="primary">
+                          <NekoSettings title="Logs">
+                            <NekoCheckboxGroup max="1">
+                              <NekoCheckbox name="logs_enabled" label="Enabled" value="1"
+                                checked={logsEnabled}
+                                description="Show all the logs from the Social Engine processes in a console inside the dashboard."
+                                onChange={(value, name) => updateOption({ value, name })} />
+                            </NekoCheckboxGroup>
+                          </NekoSettings>
+
+                          {logsEnabled && <NekoLog
+                            refreshQuery={refreshLogs}
+                            clearQuery={clearLogs}
+                            i18n={i18n}
+                          />}
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} title="Maintenance" className="primary">
+                          <NekoSettings title="Reset">
+                            <NekoButton onClick={() => { setShowModal(true) }} className="danger" disabled={busy}>
+                              Reset All Data
+                            </NekoButton>
+                          </NekoSettings>
+                        </NekoBlock>
+                      </>}
+
+                    </NekoColumn>
+
+                    {/* RIGHT COLUMN - CONTEXT SENSITIVE */}
+                    <NekoColumn minimal>
+
+                      {/* SCHEDULING SECTION - RIGHT */}
+                      {settingsSection === 'scheduling' && <>
+                        <NekoBlock busy={busy} className="primary" title="Auto Schedule">
+                          <NekoSettings title="Auto-Schedule Posts">
+                            <NekoSelect name="auto_schedule_posts" scrolldown={true}
+                              onChange={(value, name) => updateOption({ value, name })} value={autoSchedulePosts} style={{ marginTop: 0 }}>
+                              {autoSchedules.map((v) => <NekoOption id={v.value} value={v.value} label={v.label}
+                              />)}
+                            </NekoSelect>
+                          </NekoSettings>
+
+                          {autoSchedulePosts > 0 &&
+                            <>
+                              <NekoSettings title="Auto-Scheduled Services">
+                                <NekoSelect
+                                  scrolldown
+                                  multiple
+                                  name="selected_services"
+                                  value={options?.selected_services}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                >
+                                  {accounts.map((v) => <NekoOption id={v.accountId} icon={v.type} value={v.accountId} label={v.name} />)}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Post Types">
+                                <NekoSelect
+                                  scrolldown
+                                  name="selected_post_types"
+                                  value={options?.selected_post_types}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                  multiple
+                                >
+                                  {Object.keys(postTypes).map((key) => (
+                                    <NekoOption value={key} label={postTypes[key]} />
+                                  ))}
+                                </NekoSelect>
+                              </NekoSettings>
+
+                              <NekoSettings title="Tags">
+                                <NekoSelect
+                                  scrolldown
+                                  name="selected_post_tags"
+                                  value={options?.selected_post_tags}
+                                  onChange={(value, name) => updateOption({ value, name })}
+                                  description="The tags will be used to filter posts within the selected post types. If empty, all the posts will be Scheduled."
+                                  multiple
+                                >
+                                  {Object.keys(postTags).map((key) => (
+                                    <NekoOption value={key} label={postTags[key]} />
+                                  ))}
+                                </NekoSelect>
+                              </NekoSettings>
+                            </>
+                          }
+                        </NekoBlock>
+
+                        <NekoBlock busy={busy} className="primary" title="Defaults">
+                          <NekoTypo p style={{ marginBottom: '15px' }}>
+                            Configure default posting times for each account. These times will be used when auto-scheduling posts.
+                          </NekoTypo>
+                          <SettingsDefault defaults={options?.defaults} accounts={options?.accounts} busy={busy} updateOption={updateOption} />
+                        </NekoBlock>
+                      </>}
+
+                    </NekoColumn>
+                  </NekoWrapper>
+                </NekoColumn>
+
+              </NekoWrapper>
+            </NekoTab>
+
+            <NekoTab title='Pro Version'>
+              <LicenseBlock domain={domain} prefix={prefix} isPro={isPro} isRegistered={isRegistered} />
+            </NekoTab>
+
+          </NekoTabs>
+
+        </NekoColumn>
+
+        <NekoModal isOpen={showModal} onRequestClose={() => setShowModal(false)}
+          id="neko-modal-reset-all-data"
+          title="Reset all data"
+          content="Are you sure? This will reset all the options, the services, and will delete your social posts!"
+
+          okButton={{
+            label: 'Reset All Data', color: 'var(--neko-danger)',
+            onClick: () => {
+              setShowModal(false);
+              onResetAllData();
+            }
+          }}
+
+          cancelButton={{
+            label: 'Cancel', color: 'var(--neko-main-color)',
+            onClick: () => { setShowModal(false); }
+          }}
+        />
+
+        <NekoModal isOpen={optionError} onRequestClose={() => setOptionError('')}
+          id="neko-modal-option-issues"
+          title="Option Update Issues"
+          content={
+            <>
+              {optionError}<br /><br />
+              {optionError?.includes('delete all the drafts') ?
+                <NekoButton onClick={() => { setOptionError(''); deleteAllDrafts() }} className="danger">
+                  Delete All Drafts
+                </NekoButton>
+                :
+                null
+              }
+            </>
+          }
+
+          okButton={{ label: 'Close', color: 'var(--neko-main-color)', onClick: () => setOptionError('') }}
+
+        />
+
+        <NekoModal
+          isOpen={curlModal.isOpen}
+          title={`cURL: ${curlModal.title}`}
+          onRequestClose={() => setCurlModal({ isOpen: false, command: '', title: '' })}
+          cancelButton={{
+            label: "Close",
+            onClick: () => setCurlModal({ isOpen: false, command: '', title: '' })
+          }}
+        >
+          <div>
+            <pre style={{
+              background: '#f5f5f5',
+              padding: 15,
+              borderRadius: 4,
+              overflow: 'auto',
+              fontSize: 12,
+              margin: 0,
+              border: '1px solid #ddd',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-all',
+              marginBottom: 15
+            }}>
+              {curlModal.command}
+            </pre>
+            <NekoButton
+              fullWidth
+              className="primary"
+              icon="duplicate"
+              onClick={async () => {
+                await navigator.clipboard.writeText(curlModal.command);
+                setCurlModal({ isOpen: false, command: '', title: '' });
+              }}
+            >
+              Copy to Clipboard
+            </NekoButton>
+          </div>
+        </NekoModal>
+
+      </NekoWrapper>
+
+    </NekoPage>
+  );
+};
+
+export default Settings;
